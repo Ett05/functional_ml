@@ -163,3 +163,71 @@ void fml_vmap_mlp_value_and_grad_f64(
         free(scratch);
     }
 }
+
+void fml_adamw_step_f32(
+    const float* __restrict params,
+    const float* __restrict grads,
+    const float* __restrict m_in,
+    const float* __restrict v_in,
+    float* __restrict params_out,
+    float* __restrict m_out,
+    float* __restrict v_out,
+    int n,
+    float lr,
+    float beta1,
+    float beta2,
+    float eps,
+    float weight_decay,
+    int step) {
+
+    const float one_minus_b1 = 1.0f - beta1;
+    const float one_minus_b2 = 1.0f - beta2;
+    const float inv_bc1 = 1.0f / (1.0f - powf(beta1, (float)step));
+    const float inv_bc2 = 1.0f / (1.0f - powf(beta2, (float)step));
+    const float decay_factor = 1.0f - lr * weight_decay;
+
+    int i = 0;
+#ifdef __aarch64__
+    const float32x4_t vb1 = vdupq_n_f32(beta1);
+    const float32x4_t v1mb1 = vdupq_n_f32(one_minus_b1);
+    const float32x4_t vb2 = vdupq_n_f32(beta2);
+    const float32x4_t v1mb2 = vdupq_n_f32(one_minus_b2);
+    const float32x4_t vinv_bc1 = vdupq_n_f32(inv_bc1);
+    const float32x4_t vinv_bc2 = vdupq_n_f32(inv_bc2);
+    const float32x4_t vdecay = vdupq_n_f32(decay_factor);
+    const float32x4_t vlr = vdupq_n_f32(lr);
+    const float32x4_t veps = vdupq_n_f32(eps);
+
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t vp = vld1q_f32(params + i);
+        float32x4_t vg = vld1q_f32(grads + i);
+        float32x4_t vm = vld1q_f32(m_in + i);
+        float32x4_t vv = vld1q_f32(v_in + i);
+
+        float32x4_t vm_new = vfmaq_f32(vmulq_f32(vb1, vm), v1mb1, vg);
+        float32x4_t vg2 = vmulq_f32(vg, vg);
+        float32x4_t vv_new = vfmaq_f32(vmulq_f32(vb2, vv), v1mb2, vg2);
+
+        vst1q_f32(m_out + i, vm_new);
+        vst1q_f32(v_out + i, vv_new);
+
+        float32x4_t m_hat = vmulq_f32(vm_new, vinv_bc1);
+        float32x4_t v_hat = vmulq_f32(vv_new, vinv_bc2);
+        float32x4_t denom = vaddq_f32(vsqrtq_f32(v_hat), veps);
+        float32x4_t step_val = vdivq_f32(vmulq_f32(vlr, m_hat), denom);
+        float32x4_t vp_new = vsubq_f32(vmulq_f32(vp, vdecay), step_val);
+        vst1q_f32(params_out + i, vp_new);
+    }
+#endif
+    for (; i < n; i++) {
+        float p = params[i];
+        float g = grads[i];
+        float m_new = beta1 * m_in[i] + one_minus_b1 * g;
+        float v_new = beta2 * v_in[i] + one_minus_b2 * (g * g);
+        m_out[i] = m_new;
+        v_out[i] = v_new;
+        float m_hat = m_new * inv_bc1;
+        float v_hat = v_new * inv_bc2;
+        params_out[i] = p * decay_factor - lr * m_hat / (sqrtf(v_hat) + eps);
+    }
+}

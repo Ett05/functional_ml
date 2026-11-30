@@ -106,3 +106,46 @@ cabal bench
 # Run PyTorch 2.8.0 (eager + torch.compile) benchmarks
 .venv/bin/python bench/pytorch_vmap_bench.py
 ```
+
+---
+
+## 7. TinyGPT End-to-End Transformer Benchmarks (`float32`, 8 Threads)
+
+Compares **FunctionalML TinyGPT** (`TypedGPTConfig` → C99 + ARM64 NEON `float32x4_t` + Apple Accelerate `cblas_sgemm` + lock-free 8-capability parallel batching + pure fused NEON AdamW) against **PyTorch 2.8.0** (`torch.set_num_threads(8)`, eager & `torch.compile`) on an identical modern Transformer (`RMSNorm + Causal MHA + SiLU MLP + Untied LM Head + Fused Softmax Cross-Entropy`).
+
+### Cross-Framework PyTorch Autograd Equivalence (`TinyGPT-Small`, `B=4`, 111,040 params)
+* **Loss:** FunctionalML `4.169518` vs. PyTorch `4.169518` (**diff: `0.000e+00`**)
+* **All 111,040 Gradients:** **Max diff `2.980e-08`** (mean diff `1.009e-09`)
+
+### TinyGPT-Small (`V=65, T=64, D=64, H=4, L=2`, 111,040 params)
+
+| Workload | Batch | PyTorch Eager (8T) | PyTorch `torch.compile` (8T) | **FunctionalML (8T)** | Speedup (vs. Eager / `torch.compile`) |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| **Train Step (Fwd+Bwd+AdamW)** | 16 | 11.707 ms (`87.5k tok/s`) | 7.556 ms (`135.5k tok/s`) | **2.633 ms** (`388.9k tok/s`) | **4.4x / 2.9x** |
+| **Train Step (Fwd+Bwd+AdamW)** | 32 | 15.552 ms (`131.7k tok/s`) | 12.176 ms (`168.2k tok/s`) | **4.638 ms** (`441.6k tok/s`) | **3.4x / 2.6x** |
+| **DP-SGD `vmap(valueAndGrad)`** | 16 | 23.063 ms (`694 smp/s`) | 7.840 ms (`2,041 smp/s`) | **2.253 ms** (`7,102 smp/s`) | **10.2x / 3.5x** |
+| **DP-SGD `vmap(valueAndGrad)`** | 32 | 44.875 ms (`713 smp/s`) | 13.935 ms (`2,296 smp/s`) | **4.844 ms** (`6,606 smp/s`) | **9.3x / 2.9x** |
+| **KV-Cache Generation (60 tok)** | 1 | 19.886 ms (`3,017 tok/s`) | — | **0.723 ms** (**82,988 tok/s**) | **27.5x** |
+
+### TinyGPT-Medium (`V=65, T=64, D=128, H=4, L=2`, 418,688 params)
+
+| Workload | Batch | PyTorch Eager (8T) | PyTorch `torch.compile` (8T) | **FunctionalML (8T)** | Speedup (vs. Eager / `torch.compile`) |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| **Train Step (Fwd+Bwd+AdamW)** | 16 | 21.129 ms (`48.5k tok/s`) | 12.013 ms (`85.2k tok/s`) | **8.534 ms** (`120.0k tok/s`) | **2.5x / 1.4x** |
+| **Train Step (Fwd+Bwd+AdamW)** | 32 | 23.631 ms (`86.7k tok/s`) | 19.308 ms (`106.1k tok/s`) | **14.288 ms** (`143.3k tok/s`) | **1.7x / 1.4x** |
+| **DP-SGD `vmap(valueAndGrad)`** | 16 | 59.554 ms (`269 smp/s`) | 15.251 ms (`1,049 smp/s`) | **6.776 ms** (`2,361 smp/s`) | **8.8x / 2.3x** |
+| **DP-SGD `vmap(valueAndGrad)`** | 32 | 115.918 ms (`276 smp/s`) | 30.376 ms (`1,053 smp/s`) | **14.021 ms** (`2,282 smp/s`) | **8.3x / 2.2x** |
+| **KV-Cache Generation (60 tok)** | 1 | 21.454 ms (`2,797 tok/s`) | — | **2.599 ms** (**23,086 tok/s**) | **8.3x** |
+
+### Reproducing TinyGPT Benchmarks & Demo
+
+```bash
+# Run TinyGPT Haskell benchmark (also exports /tmp verification fixture)
+cabal bench functional-ml-gpt-bench
+
+# Verify exact gradient equivalence vs PyTorch autograd & run PyTorch GPT benchmarks
+.venv/bin/python bench/pytorch_gpt_bench.py
+
+# Train & generate on TinyShakespeare
+cabal run tiny-gpt-demo
+```

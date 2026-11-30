@@ -23,8 +23,13 @@ This project demonstrates how core functional programming principles—**immutab
 4. **Compile-Time Shape-Safe Tensors & Networks (`DataKinds` + `GADTs`)**
    - `Tensor '[m, n]` and `TypedNet i o` catch layer dimension mismatches at compile time and compile directly via `toModelSpec`.
 
-5. **Pure Neural Networks, Optimizers & Training Loops**
-   - Explicit parameter records (`DenseParams`, `MLPParams`), pure state-transition optimizers (`sgdStep`, `adamStep`), and tail-recursive training loops.
+5. **TinyGPT End-to-End Transformer (`GPT.Config` + `GPT.Codegen` + `StorableF32`)**
+   - Compile-time shape-verified GPT config (`TypedGPTConfig v t d h l` enforcing `Mod d h ~ 0`).
+   - Compiles RMSNorm + Causal Multi-Head Self-Attention + SiLU MLP + Fused Softmax Cross-Entropy + KV-Cached Generation + Pure Fused NEON AdamW into C99/NEON/Apple Accelerate (`cblas_sgemm`).
+   - Trains on `data/tiny_shakespeare.txt` (`cabal run tiny-gpt-demo`) and matches PyTorch 2.8.0 autograd across all 111,040 parameters (`max diff: 2.980e-08`).
+
+6. **Pure Neural Networks, Optimizers & Training Loops**
+   - Explicit parameter records (`DenseParams`, `MLPParams`), pure state-transition optimizers (`sgdStep`, `adamStep`, `adamWStepF32`), and tail-recursive training loops.
 
 ---
 
@@ -63,16 +68,20 @@ functional_ml/
 cabal build all
 
 # Run the XOR & AD demo
-cabal run
+cabal run functional-ml-demo
 
-# Run the test suite (FFI bounds, AD precision, auto-compiled 2L/3L kernels, Typed tensors)
+# Train & generate Shakespeare with TinyGPT
+cabal run tiny-gpt-demo
+
+# Run the test suite (FFI bounds, AD precision, auto-compiled 2L/3L kernels, Typed tensors, TinyGPT)
 cabal test --test-show-details=direct
 
-# Run the Haskell benchmark
+# Run the MLP and TinyGPT benchmarks
 cabal bench
 
-# Run the head-to-head PyTorch benchmark (requires torch in .venv)
+# Run the head-to-head PyTorch benchmarks (requires torch in .venv)
 .venv/bin/python bench/pytorch_vmap_bench.py
+.venv/bin/python bench/pytorch_gpt_bench.py
 ```
 
 ---
