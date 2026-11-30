@@ -3,8 +3,9 @@ name:               functional-ml
 version:            0.1.0.0
 synopsis:           A purely functional machine learning and automatic differentiation library in Haskell
 description:        Demonstrates forward-mode (dual numbers) and reverse-mode (computational DAG)
-                    automatic differentiation, functional neural network layers, optimizers, and
-                    zero-copy Storable FFI kernels.
+                    automatic differentiation, functional neural network layers, optimizers,
+                    zero-copy Storable FFI kernels, auto-generated C/NEON codegen, and
+                    compile-time shape-verified tensors.
 license:            MIT
 author:             Girik Setya
 category:           Machine Learning, Functional Programming
@@ -23,7 +24,11 @@ library
     hs-source-dirs:     src
     c-sources:          cbits/kernels.c
     include-dirs:       cbits
-    cc-options:         -O3 -ffast-math -Wall
+    cc-options:         -O3 -fno-math-errno -Wall
+    build-depends:      directory >= 1.3
+                      , filepath >= 1.4
+                      , process >= 1.6
+                      , unix >= 2.7
     exposed-modules:    FunctionalML
                       , FunctionalML.Core
                       , FunctionalML.Autograd.Dual
@@ -32,10 +37,20 @@ library
                       , FunctionalML.NN.Loss
                       , FunctionalML.NN.Optim
                       , FunctionalML.Tensor.Storable
+                      , FunctionalML.Compiler.Codegen
+                      , FunctionalML.Tensor.Typed
 
 executable functional-ml-demo
     import:             common-options
     hs-source-dirs:     app
+    main-is:            Main.hs
+    build-depends:      functional-ml
+    ghc-options:        -threaded -rtsopts -with-rtsopts=-N
+
+test-suite functional-ml-test
+    import:             common-options
+    type:               exitcode-stdio-1.0
+    hs-source-dirs:     test
     main-is:            Main.hs
     build-depends:      functional-ml
     ghc-options:        -threaded -rtsopts -with-rtsopts=-N

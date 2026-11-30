@@ -1,3 +1,5 @@
+{-# LANGUAGE DataKinds #-}
+{-# LANGUAGE TypeApplications #-}
 module Main where
 
 import Control.Exception (evaluate)
@@ -36,6 +38,18 @@ runStorablePar paramsVec xVec yVec batchSize inDim hiddenDim outDim = do
   let (lv, gv) = vmapMlpValueAndGradPar paramsVec xVec yVec batchSize inDim hiddenDim outDim
   evaluate (forceVec lv + forceVec gv)
 
+{-# NOINLINE runCompiled1T #-}
+runCompiled1T :: CompiledKernel -> Vec -> Vec -> Vec -> Int -> IO Double
+runCompiled1T ck paramsVec xVec yVec batchSize = do
+  let (lv, gv) = runCompiledVmap ck paramsVec xVec yVec batchSize
+  evaluate (forceVec lv + forceVec gv)
+
+{-# NOINLINE runCompiledPar #-}
+runCompiledPar :: CompiledKernel -> Vec -> Vec -> Vec -> Int -> IO Double
+runCompiledPar ck paramsVec xVec yVec batchSize = do
+  let (lv, gv) = runCompiledVmapPar ck paramsVec xVec yVec batchSize
+  evaluate (forceVec lv + forceVec gv)
+
 -- | Time an IO action in microseconds across `iters` runs (after `warmup` runs)
 measureUs :: Int -> Int -> (Int -> IO Double) -> IO (Double, Double, Double)
 measureUs warmup iters action = do
@@ -55,12 +69,11 @@ measureUs warmup iters action = do
 main :: IO ()
 main = do
   caps <- getNumCapabilities
-  putStrLn "================================================================="
-  putStrLn "  FunctionalML Benchmark: vmap(valueAndGrad) Per-Sample Kernel   "
-  putStrLn "================================================================="
-  printf "GHC Capabilities (threads): %d\n\n" caps
+  putStrLn "==========================================================================="
+  putStrLn "    FunctionalML Benchmark: vmap(valueAndGrad) Static & Auto-Compiled      "
+  putStrLn "==========================================================================="
+  printf "GHC Capabilities (threads): %d | C Flags: -O3 -fno-math-errno (Strict IEEE-754)\n\n" caps
 
-  -- Model architecture: 16 -> 64 -> 4
   let inDim = 16
       hiddenDim = 64
       outDim = 4
@@ -69,75 +82,116 @@ main = do
       numParams = length flatParams
       paramsVec = fromList flatParams
 
-  -- -------------------------------------------------------------
-  -- 1. Correctness Check: Fused C/NEON Kernel vs Pure Reverse AD
-  -- -------------------------------------------------------------
-  putStrLn "--- 1. Correctness Check (Storable C/NEON vs Reverse.hs Tape) ---"
-  let checkBatch = 8
-      sampleInputs  = [ [sin (fromIntegral (s * inDim + i) * 0.3) | i <- [0 .. inDim - 1]] | s <- [0 .. checkBatch - 1] ]
-      sampleTargets = [ [cos (fromIntegral (s * outDim + o) * 0.5) | o <- [0 .. outDim - 1]] | s <- [0 .. checkBatch - 1] ]
-      inVec  = fromList (concat sampleInputs)
-      tgtVec = fromList (concat sampleTargets)
+      net2 :: TypedNet 16 4
+      net2 = NetSeq (NetLayer @16 @64 ActReLU) (NetLayer @64 @4 ActSigmoid)
+      spec2 = toModelSpec net2 LossMSE
 
-      (cLossesV, cGradsV) = vmapMlpValueAndGrad paramsVec inVec tgtVec checkBatch inDim hiddenDim outDim
-      cLosses = toList cLossesV
-      cGrads  = toList cGradsV
+      net3 :: TypedNet 16 4
+      net3 = NetSeq
+        (NetLayer @16 @64 ActReLU)
+        (NetSeq (NetLayer @64 @32 ActTanh) (NetLayer @32 @4 ActSigmoid))
+      spec3 = toModelSpec net3 LossMSE
+      numParams3 = modelParamCount spec3
+      paramsVec3 = fromList [sin (fromIntegral i * 0.13) * 0.35 | i <- [0 .. numParams3 - 1]]
 
-      hsPerSample (x, y) = valueAndGradN (\pExprs -> do
-          inExprs <- mapM constExpr x
-          preds   <- mlpForwardTape pExprs inExprs inDim hiddenDim outDim
-          mseLossTape preds y
-        ) flatParams
-      hsResults = map hsPerSample (zip sampleInputs sampleTargets)
-      hsLosses  = map fst hsResults
-      hsGrads   = concatMap snd hsResults
+  withCompiledKernel spec2 $ \ck2 ->
+    withCompiledKernel spec3 $ \ck3 -> do
+      -- -------------------------------------------------------------
+      -- 1. Correctness Check: Static & Auto-Compiled vs Reverse AD
+      -- -------------------------------------------------------------
+      putStrLn "--- 1. Correctness Check (Static & Auto-Compiled vs Reverse.hs Tape) ---"
+      let checkBatch = 8
+          sampleInputs  = [ [sin (fromIntegral (s * inDim + i) * 0.3) | i <- [0 .. inDim - 1]] | s <- [0 .. checkBatch - 1] ]
+          sampleTargets = [ [cos (fromIntegral (s * outDim + o) * 0.5) | o <- [0 .. outDim - 1]] | s <- [0 .. checkBatch - 1] ]
+          inVec  = fromList (concat sampleInputs)
+          tgtVec = fromList (concat sampleTargets)
 
-      maxLossErr = maximum (zipWith (\a b -> abs (a - b)) cLosses hsLosses)
-      maxGradErr = maximum (zipWith (\a b -> abs (a - b)) cGrads hsGrads)
+          (cLossesV, cGradsV) = vmapMlpValueAndGrad paramsVec inVec tgtVec checkBatch inDim hiddenDim outDim
+          (gLossesV, gGradsV) = runCompiledVmapPar ck2 paramsVec inVec tgtVec checkBatch
 
-  printf "Max Loss Diff: %.3e\n" maxLossErr
-  printf "Max Grad Diff: %.3e\n" maxGradErr
-  if maxLossErr < 1e-12 && maxGradErr < 1e-12
-    then putStrLn "PASS: Fused C/NEON kernel matches pure Reverse AD to machine precision.\n"
-    else error "FAIL: Numerical mismatch between C/NEON kernel and Reverse AD!"
+          hsPerSample (x, y) = valueAndGradN (\pExprs -> do
+              inExprs <- mapM constExpr x
+              preds   <- mlpForwardTape pExprs inExprs inDim hiddenDim outDim
+              mseLossTape preds y
+            ) flatParams
+          hsResults = map hsPerSample (zip sampleInputs sampleTargets)
+          hsLosses  = map fst hsResults
+          hsGrads   = concatMap snd hsResults
 
-  -- -------------------------------------------------------------
-  -- 2. Scaling Benchmark across Batch Sizes
-  -- -------------------------------------------------------------
-  putStrLn "--- 2. Throughput & Latency Benchmark (MLP 16 -> 64 -> 4) ---"
-  printf "Parameters per sample: %d\n\n" numParams
-  printf "%-10s | %-23s | %-11s | %-11s | %-11s | %-12s\n"
-    ("Batch" :: String) ("Backend" :: String) ("Min (us)" :: String) ("Med (us)" :: String) ("p95 (us)" :: String) ("Samples/sec" :: String)
-  putStrLn (replicate 91 '-')
+          maxLossErr    = maximum (zipWith (\a b -> abs (a - b)) (toList cLossesV) hsLosses)
+          maxGradErr    = maximum (zipWith (\a b -> abs (a - b)) (toList cGradsV) hsGrads)
+          maxGenLossErr = maximum (zipWith (\a b -> abs (a - b)) (toList gLossesV) hsLosses)
+          maxGenErr     = maximum (zipWith (\a b -> abs (a - b)) (toList gGradsV) hsGrads)
 
-  forM_ [64, 256, 1024, 4096] $ \batchSize -> do
-    let xs = [ sin (fromIntegral (s * inDim + i) * 0.17) | s <- [0 .. batchSize - 1], i <- [0 .. inDim - 1] ]
-        ys = [ cos (fromIntegral (s * outDim + o) * 0.23) | s <- [0 .. batchSize - 1], o <- [0 .. outDim - 1] ]
-        xVec = fromList xs
-        yVec = fromList ys
-        samples = [ (take inDim (drop (s * inDim) xs), take outDim (drop (s * outDim) ys)) | s <- [0 .. batchSize - 1] ]
+      printf "Static 2-Layer  | Max Loss Diff: %.3e | Max Grad Diff: %.3e\n" maxLossErr maxGradErr
+      printf "Codegen 2-Layer | Max Loss Diff: %.3e | Max Grad Diff: %.3e\n" maxGenLossErr maxGenErr
+      if maxLossErr < 1e-12 && maxGradErr < 1e-12 && maxGenLossErr < 1e-12 && maxGenErr < 1e-12
+        then putStrLn "PASS: Both static and auto-compiled kernels match pure Reverse AD.\n"
+        else error "FAIL: Numerical mismatch!"
 
-    -- Only run slow Haskell list Tape on batch <= 256 so bench stays snappy
-    if batchSize <= 256
-      then do
-        (mn, md, p95) <- measureUs 1 3 $ \_ ->
-          runTapeBench flatParams samples inDim hiddenDim outDim
-        let sps = fromIntegral batchSize / (md / 1e6)
-        printf "%-10d | %-23s | %11.1f | %11.1f | %11.1f | %12.0f\n"
-          batchSize ("Haskell Tape ([Double])" :: String) mn md p95 sps
-      else pure ()
+      -- -------------------------------------------------------------
+      -- 2. 2-Layer MLP Scaling Benchmark (16 -> 64 -> 4)
+      -- -------------------------------------------------------------
+      putStrLn "--- 2. 2-Layer MLP Benchmark (16 -> 64 -> 4, ReLU -> Sigmoid -> MSE) ---"
+      printf "Parameters per sample: %d\n\n" numParams
+      printf "%-8s | %-25s | %-11s | %-11s | %-11s | %-12s\n"
+        ("Batch" :: String) ("Backend" :: String) ("Min (us)" :: String) ("Med (us)" :: String) ("p95 (us)" :: String) ("Samples/sec" :: String)
+      putStrLn (replicate 91 '-')
 
-    -- Storable C/NEON Single-Core
-    (mn1, md1, p95_1) <- measureUs 5 25 $ \_ ->
-      runStorable1T paramsVec xVec yVec batchSize inDim hiddenDim outDim
-    let sps1 = fromIntegral batchSize / (md1 / 1e6)
-    printf "%-10d | %-23s | %11.1f | %11.1f | %11.1f | %12.0f\n"
-      batchSize ("Storable C/NEON (1T)" :: String) mn1 md1 p95_1 sps1
+      forM_ [64, 256, 1024, 4096] $ \batchSize -> do
+        let xs = [ sin (fromIntegral (s * inDim + i) * 0.17) | s <- [0 .. batchSize - 1], i <- [0 .. inDim - 1] ]
+            ys = [ cos (fromIntegral (s * outDim + o) * 0.23) | s <- [0 .. batchSize - 1], o <- [0 .. outDim - 1] ]
+            xVec = fromList xs
+            yVec = fromList ys
+            samples = [ (take inDim (drop (s * inDim) xs), take outDim (drop (s * outDim) ys)) | s <- [0 .. batchSize - 1] ]
 
-    -- Storable C/NEON Multi-Core Parallel
-    (mnP, mdP, p95_P) <- measureUs 5 25 $ \_ ->
-      runStorablePar paramsVec xVec yVec batchSize inDim hiddenDim outDim
-    let spsP = fromIntegral batchSize / (mdP / 1e6)
-    printf "%-10d | %-23s | %11.1f | %11.1f | %11.1f | %12.0f\n"
-      batchSize ("Storable C/NEON (Par)" :: String) mnP mdP p95_P spsP
-    putStrLn (replicate 91 '-')
+        if batchSize <= 256
+          then do
+            (mn, md, p95) <- measureUs 1 3 $ \_ ->
+              runTapeBench flatParams samples inDim hiddenDim outDim
+            let sps = fromIntegral batchSize / (md / 1e6)
+            printf "%-8d | %-25s | %11.1f | %11.1f | %11.1f | %12.0f\n"
+              batchSize ("Haskell Tape ([Double])" :: String) mn md p95 sps
+          else pure ()
+
+        (mn1, md1, p95_1) <- measureUs 5 25 $ \_ ->
+          runStorable1T paramsVec xVec yVec batchSize inDim hiddenDim outDim
+        printf "%-8d | %-25s | %11.1f | %11.1f | %11.1f | %12.0f\n"
+          batchSize ("Static C/NEON (1T)" :: String) mn1 md1 p95_1 (fromIntegral batchSize / (md1 / 1e6))
+
+        (mnP, mdP, p95_P) <- measureUs 5 25 $ \_ ->
+          runStorablePar paramsVec xVec yVec batchSize inDim hiddenDim outDim
+        printf "%-8d | %-25s | %11.1f | %11.1f | %11.1f | %12.0f\n"
+          batchSize ("Static C/NEON (Par)" :: String) mnP mdP p95_P (fromIntegral batchSize / (mdP / 1e6))
+
+        (mnG, mdG, p95_G) <- measureUs 5 25 $ \_ ->
+          runCompiledPar ck2 paramsVec xVec yVec batchSize
+        printf "%-8d | %-25s | %11.1f | %11.1f | %11.1f | %12.0f\n"
+          batchSize ("Auto-Compiled NEON (Par)" :: String) mnG mdG p95_G (fromIntegral batchSize / (mdG / 1e6))
+        putStrLn (replicate 91 '-')
+
+      -- -------------------------------------------------------------
+      -- 3. 3-Layer MLP Scaling Benchmark (16 -> 64 -> 32 -> 4)
+      -- -------------------------------------------------------------
+      putStrLn "\n--- 3. Auto-Compiled 3-Layer MLP Benchmark (16 -> 64 -> 32 -> 4, ReLU -> Tanh -> Sigmoid) ---"
+      printf "Parameters per sample: %d\n\n" numParams3
+      printf "%-8s | %-25s | %-11s | %-11s | %-11s | %-12s\n"
+        ("Batch" :: String) ("Backend" :: String) ("Min (us)" :: String) ("Med (us)" :: String) ("p95 (us)" :: String) ("Samples/sec" :: String)
+      putStrLn (replicate 91 '-')
+
+      forM_ [64, 256, 1024, 4096] $ \batchSize -> do
+        let xs = [ sin (fromIntegral (s * inDim + i) * 0.17) | s <- [0 .. batchSize - 1], i <- [0 .. inDim - 1] ]
+            ys = [ cos (fromIntegral (s * outDim + o) * 0.23) | s <- [0 .. batchSize - 1], o <- [0 .. outDim - 1] ]
+            xVec = fromList xs
+            yVec = fromList ys
+
+        (mn3_1, md3_1, p95_3_1) <- measureUs 5 25 $ \_ ->
+          runCompiled1T ck3 paramsVec3 xVec yVec batchSize
+        printf "%-8d | %-25s | %11.1f | %11.1f | %11.1f | %12.0f\n"
+          batchSize ("Auto-Compiled 3L (1T)" :: String) mn3_1 md3_1 p95_3_1 (fromIntegral batchSize / (md3_1 / 1e6))
+
+        (mn3_P, md3_P, p95_3_P) <- measureUs 5 25 $ \_ ->
+          runCompiledPar ck3 paramsVec3 xVec yVec batchSize
+        printf "%-8d | %-25s | %11.1f | %11.1f | %11.1f | %12.0f\n"
+          batchSize ("Auto-Compiled 3L (Par)" :: String) mn3_P md3_P p95_3_P (fromIntegral batchSize / (md3_P / 1e6))
+        putStrLn (replicate 91 '-')
