@@ -153,4 +153,104 @@ main = do
       assertClose "matVecBiasTyped matches expected" (toList (unTensor res)) [141.0, 322.0] 1e-12
       assertBool "dotTyped matches expected" (abs (dotTyped mX mX - 1400.0) < 1e-12)
 
+  -- 5. TinyGPT: Compile-Time Config, Finite-Diff Gradients, KV-Cache Exactness & AdamW
+  let gptTyped :: TypedGPTConfig 8 4 8 2 2
+      gptTyped = TypedGPTConfig
+      gptCfg = toGPTConfig gptTyped
+      gptP   = initGPTParams gptCfg 1337
+      nGptP  = gptParamCount gptCfg
+      gptToks = fromListI32 [0, 3, 5, 2,  7, 1, 4, 6]
+      gptTgts = fromListI32 [3, 5, 2, 1,  1, 4, 6, 0]
+
+  withCompiledGPT gptCfg $ \cg -> do
+    let (loss1T, grad1T) = gptBatchValueAndGrad cg gptP gptToks gptTgts 2
+        (lossPar, gradPar) = gptBatchValueAndGradPar cg gptP gptToks gptTgts 2
+        (vmapLosses, vmapGrads) = gptVmapValueAndGradPar cg gptP gptToks gptTgts 2
+        g1List  = toListF32 grad1T
+        gParList = toListF32 gradPar
+        vLList  = toListF32 vmapLosses
+        vGList  = toListF32 vmapGrads
+        avgVmapLoss = sum vLList / 2.0
+        avgVmapGrad = zipWith (\a b -> (a + b) * 0.5) (take nGptP vGList) (drop nGptP vGList)
+
+    assertBool "GPT 1T vs Par loss match" (abs (loss1T - lossPar) < 1e-6)
+    assertBool "GPT 1T vs vmap mean loss match" (abs (loss1T - avgVmapLoss) < 1e-6)
+    assertClose "GPT 1T vs Par grads match" (map realToFrac gParList) (map realToFrac g1List) 1e-5
+    assertClose "GPT 1T vs vmap mean grads match" (map realToFrac avgVmapGrad) (map realToFrac g1List) 1e-5
+
+    -- Finite-difference gradient check across EVERY parameter tensor type:
+    -- wte, wpe, ln1_g, wqkv, wo, ln2_g, w1, w2, lnf_g, lm_head
+    let v = gptVocab gptCfg
+        t = gptSeqLen gptCfg
+        d = gptDModel gptCfg
+        ff = gptFFDim gptCfg
+        lStride = gptLayerParamCount gptCfg
+        l0Base = v * d + t * d
+        l1Base = l0Base + lStride
+        lnfBase = l1Base + lStride
+        lmBase = lnfBase + d
+        probeIndices =
+          [ 0, 5, v * d - 1                             -- wte
+          , v * d, v * d + 11                           -- wpe
+          , l0Base, l0Base + d - 1                      -- layer 0 ln1_g
+          , l0Base + d + 3, l0Base + d + d * d + 7      -- layer 0 wqkv (Q and K)
+          , l0Base + d + 2 * d * d + 5                  -- layer 0 wqkv (V)
+          , l0Base + d + 3 * d * d + 4                  -- layer 0 wo
+          , l0Base + d + 4 * d * d                      -- layer 0 ln2_g
+          , l0Base + 2 * d + 4 * d * d + 9              -- layer 0 w1
+          , l0Base + 2 * d + 4 * d * d + ff * d + 12    -- layer 0 w2
+          , l1Base, l1Base + d + 4                      -- layer 1 ln1_g & wqkv
+          , l1Base + d + 3 * d * d + 2                  -- layer 1 wo
+          , l1Base + 2 * d + 4 * d * d + 17             -- layer 1 w1
+          , l1Base + 2 * d + 4 * d * d + ff * d + 6     -- layer 1 w2
+          , lnfBase, lnfBase + 3                        -- lnf_g
+          , lmBase, lmBase + 19, nGptP - 1              -- lm_head
+          ]
+        pList = toListF32 gptP
+        epsFD = 3e-3 :: Float
+        replaceAt idx val xs = take idx xs ++ [val] ++ drop (idx + 1) xs
+        fdCheck idx =
+          let pPlus  = fromListF32 (replaceAt idx (pList !! idx + epsFD) pList)
+              pMinus = fromListF32 (replaceAt idx (pList !! idx - epsFD) pList)
+              lPlus  = fst (gptBatchValueAndGrad cg pPlus gptToks gptTgts 2)
+              lMinus = fst (gptBatchValueAndGrad cg pMinus gptToks gptTgts 2)
+              fdGrad = realToFrac (lPlus - lMinus) / (2.0 * realToFrac epsFD) :: Double
+              anGrad = realToFrac (g1List !! idx) :: Double
+              absErr = abs (fdGrad - anGrad)
+              relErr = absErr / max 1e-2 (abs anGrad)
+          in (idx, absErr, relErr)
+        fdResults = map fdCheck probeIndices
+        worstAbs = maximum [a | (_, a, _) <- fdResults]
+        worstRel = maximum [r | (_, _, r) <- fdResults]
+
+    printf "[PASS] GPT Finite-Diff check (%d probes across all layers): worst abs=%.3e, worst rel=%.3e\n"
+      (length probeIndices) worstAbs worstRel
+    assertBool "GPT Finite-Diff gradients within float32 tolerance" (worstAbs < 2e-3 && worstRel < 2e-2)
+
+    -- KV-Cache exactness check vs full-sequence gptForwardLogits
+    let promptToks = [0, 3, 5, 2]
+        fullLogits = toListF32 (gptForwardLogits cg gptP (fromListI32 (map fromIntegral promptToks)))
+        kvLogits   = concat (gptStepKVAll cg gptP promptToks)
+    assertClose "GPT KV-Cache logits match full forward pass"
+      (map realToFrac kvLogits) (map realToFrac fullLogits) 1e-5
+
+  -- Pure AdamW check
+  let awCfg = AdamWConfig 0.01 0.9 0.99 1e-8 0.1
+      awSt0 = initAdamWState 4
+      awP0  = fromListF32 [1.0, -2.0, 0.5, 4.0]
+      awG0  = fromListF32 [0.1, -0.2, 0.3, -0.4]
+      (awSt1, awP1) = adamWStepF32 awCfg awSt0 awP0 awG0
+      expectedP1 =
+        [ let m1 = 0.1 * g
+              v1 = 0.01 * g * g
+              mHat = m1 / (1.0 - 0.9)
+              vHat = v1 / (1.0 - 0.99)
+          in p * (1.0 - 0.01 * 0.1) - 0.01 * mHat / (sqrt vHat + 1e-8)
+        | (p, g) <- [(1.0, 0.1), (-2.0, -0.2), (0.5, 0.3), (4.0, -0.4)]
+        ]
+  assertBool "AdamW increments step count" (awStep awSt1 == 1)
+  assertClose "AdamW step matches analytical formula" (map realToFrac (toListF32 awP1)) expectedP1 1e-6
+  assertThrows "adamWStepF32 rejects mismatched lengths" $
+    snd (adamWStepF32 awCfg awSt0 awP0 (fromListF32 [0.1, 0.2]))
+
   putStrLn "All tests passed!"

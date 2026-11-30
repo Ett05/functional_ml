@@ -32,6 +32,25 @@ void fml_vmap_mlp_value_and_grad_f64(
     int hidden_dim,
     int out_dim);
 
+/*
+ * Pure fused ARM64 NEON AdamW optimizer step (float32).
+ */
+void fml_adamw_step_f32(
+    const float* params,
+    const float* grads,
+    const float* m_in,
+    const float* v_in,
+    float* params_out,
+    float* m_out,
+    float* v_out,
+    int n,
+    float lr,
+    float beta1,
+    float beta2,
+    float eps,
+    float weight_decay,
+    int step);
+
 #ifdef __cplusplus
 }
 #endif

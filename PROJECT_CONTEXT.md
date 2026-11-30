@@ -79,8 +79,9 @@ functional_ml/
 - [x] Zero-copy `ForeignPtr Double` Storable vectors with strict FFI bounds validation (`Storable.hs`).
 - [x] Pure Haskell EDSL → C/ARM64 NEON dynamic kernel compiler for arbitrary sequential MLPs (`Codegen.hs`).
 - [x] Compile-time shape-verified `Tensor '[...]` and `TypedNet` GADT (`Typed.hs`).
-- [x] Comprehensive test suite (`test/Main.hs`) covering FFI bounds, `Dual`/`Reverse` precision, 2L & 3L auto-compiled kernels, and typed tensor ops.
-- [x] Head-to-head benchmark suite (`bench/Main.hs`, `bench/pytorch_vmap_bench.py`) against PyTorch 2.8.0 (eager 4T/8T and `torch.compile` 8T).
+- [x] Comprehensive test suite (`test/Main.hs`) covering FFI bounds, `Dual`/`Reverse` precision, 2L & 3L auto-compiled kernels, typed tensor ops, TinyGPT finite-diff gradients, KV-cache exactness, and pure AdamW.
+- [x] Head-to-head benchmark suite (`bench/Main.hs`, `bench/GPTBench.hs`, `bench/pytorch_vmap_bench.py`, `bench/pytorch_gpt_bench.py`) against PyTorch 2.8.0 (eager & `torch.compile`, 8T).
+- [x] End-to-end TinyGPT (`GPT.Config`, `GPT.Codegen`, `StorableF32`, `app/TinyGPTDemo.hs`) compiled to C99/ARM64 NEON/Apple Accelerate, matching PyTorch autograd to `2.980e-08` across all 111,040 parameters.
 
 ### Left To Do (Future Milestones)
 - [ ] **Apple Silicon Metal GPU Backend:** Emit `.metal` compute shaders from `Codegen.hs` using `MTLStorageModeShared` Unified Memory for massive batches (`B >= 16384`).

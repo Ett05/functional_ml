@@ -4,8 +4,8 @@ version:            0.1.0.0
 synopsis:           A purely functional machine learning and automatic differentiation library in Haskell
 description:        Demonstrates forward-mode (dual numbers) and reverse-mode (computational DAG)
                     automatic differentiation, functional neural network layers, optimizers,
-                    zero-copy Storable FFI kernels, auto-generated C/NEON codegen, and
-                    compile-time shape-verified tensors.
+                    zero-copy Storable FFI kernels, auto-generated C/NEON/Accelerate codegen,
+                    compile-time shape-verified tensors, and TinyGPT training/inference.
 license:            MIT
 author:             Girik Setya
 category:           Machine Learning, Functional Programming
@@ -37,8 +37,11 @@ library
                       , FunctionalML.NN.Loss
                       , FunctionalML.NN.Optim
                       , FunctionalML.Tensor.Storable
+                      , FunctionalML.Tensor.StorableF32
                       , FunctionalML.Compiler.Codegen
                       , FunctionalML.Tensor.Typed
+                      , FunctionalML.GPT.Config
+                      , FunctionalML.GPT.Codegen
 
 executable functional-ml-demo
     import:             common-options
@@ -46,6 +49,13 @@ executable functional-ml-demo
     main-is:            Main.hs
     build-depends:      functional-ml
     ghc-options:        -threaded -rtsopts -with-rtsopts=-N
+
+executable tiny-gpt-demo
+    import:             common-options
+    hs-source-dirs:     app
+    main-is:            TinyGPTDemo.hs
+    build-depends:      functional-ml
+    ghc-options:        -O2 -threaded -rtsopts -with-rtsopts=-N
 
 test-suite functional-ml-test
     import:             common-options
@@ -60,5 +70,13 @@ benchmark functional-ml-bench
     type:               exitcode-stdio-1.0
     hs-source-dirs:     bench
     main-is:            Main.hs
+    build-depends:      functional-ml
+    ghc-options:        -O2 -threaded -rtsopts -with-rtsopts=-N
+
+benchmark functional-ml-gpt-bench
+    import:             common-options
+    type:               exitcode-stdio-1.0
+    hs-source-dirs:     bench
+    main-is:            GPTBench.hs
     build-depends:      functional-ml
     ghc-options:        -O2 -threaded -rtsopts -with-rtsopts=-N
