@@ -1,4 +1,3 @@
-{-# LANGUAGE CApiFFI #-}
 {-# LANGUAGE ForeignFunctionInterface #-}
 {-# LANGUAGE StrictData #-}
 module FunctionalML.Tensor.Storable
@@ -9,6 +8,7 @@ module FunctionalML.Tensor.Storable
   , sliceVec
   , vecLength
   , indexVec
+  , withVecPtr
   , dotStorable
   , matVecBiasStorable
   , vmapMlpValueAndGrad
@@ -20,7 +20,7 @@ import Control.Monad (forM, forM_)
 import Foreign.C.Types (CDouble (..), CInt (..))
 import Foreign.ForeignPtr (ForeignPtr, mallocForeignPtrArray, withForeignPtr)
 import Foreign.Marshal.Array (peekArray, pokeArray)
-import Foreign.Ptr (Ptr, plusPtr)
+import Foreign.Ptr (Ptr, castPtr, plusPtr)
 import Foreign.Storable (peekElemOff, sizeOf)
 import GHC.Conc (getNumCapabilities)
 import System.IO.Unsafe (unsafePerformIO)
@@ -101,40 +101,66 @@ dotStorable a b
   | otherwise = unsafePerformIO $
       withVecPtr a $ \pa ->
       withVecPtr b $ \pb -> do
-        CDouble res <- c_dot_f64 (castPtrDouble pa) (castPtrDouble pb) (fromIntegral (vecLen a))
+        CDouble res <- c_dot_f64 (castPtr pa) (castPtr pb) (fromIntegral (vecLen a))
         pure res
 
 matVecBiasStorable :: Vec -> Vec -> Vec -> Int -> Int -> Vec
-matVecBiasStorable w x b outDim inDim = unsafePerformIO $ do
-  outFp <- mallocForeignPtrArray outDim
-  withVecPtr w $ \pw ->
-    withVecPtr x $ \px ->
-    withVecPtr b $ \pb ->
-    withForeignPtr outFp $ \pout ->
-      c_matvec_bias_f64 (castPtrDouble pw) (castPtrDouble px) (castPtrDouble pb) (castPtrDouble pout)
-        (fromIntegral outDim) (fromIntegral inDim)
-  pure (Vec outFp 0 outDim)
+matVecBiasStorable w x b outDim inDim
+  | outDim <= 0 || inDim <= 0 =
+      error "matVecBiasStorable: dimensions must be positive"
+  | vecLen w < outDim * inDim =
+      error "matVecBiasStorable: weight buffer too small"
+  | vecLen x < inDim =
+      error "matVecBiasStorable: input buffer too small"
+  | vecLen b < outDim =
+      error "matVecBiasStorable: bias buffer too small"
+  | otherwise = unsafePerformIO $ do
+      outFp <- mallocForeignPtrArray outDim
+      withVecPtr w $ \pw ->
+        withVecPtr x $ \px ->
+        withVecPtr b $ \pb ->
+        withForeignPtr outFp $ \pout ->
+          c_matvec_bias_f64 (castPtr pw) (castPtr px) (castPtr pb) (castPtr pout)
+            (fromIntegral outDim) (fromIntegral inDim)
+      pure (Vec outFp 0 outDim)
+
+validateMlpArgs :: String -> Vec -> Vec -> Vec -> Int -> Int -> Int -> Int -> Int
+validateMlpArgs fnName params inputs targets batchSize inDim hiddenDim outDim
+  | batchSize < 0 = error (fnName ++ ": negative batchSize")
+  | inDim <= 0 || hiddenDim <= 0 || outDim <= 0 =
+      error (fnName ++ ": layer dimensions must be positive")
+  | vecLen params < numParams =
+      error (fnName ++ ": params buffer too small")
+  | vecLen inputs < batchSize * inDim =
+      error (fnName ++ ": inputs buffer too small")
+  | vecLen targets < batchSize * outDim =
+      error (fnName ++ ": targets buffer too small")
+  | otherwise = numParams
+  where
+    numParams = hiddenDim * inDim + hiddenDim + outDim * hiddenDim + outDim
 
 -- | Single-threaded fused per-sample valueAndGrad over a contiguous batch.
 -- Returns (lossesVec [batchSize], gradsVec [batchSize * numParams]).
 vmapMlpValueAndGrad
   :: Vec -> Vec -> Vec -> Int -> Int -> Int -> Int -> (Vec, Vec)
 vmapMlpValueAndGrad params inputs targets batchSize inDim hiddenDim outDim =
-  unsafePerformIO $ do
-    let numParams = hiddenDim * inDim + hiddenDim + outDim * hiddenDim + outDim
-    lossesFp <- mallocForeignPtrArray batchSize
-    gradsFp  <- mallocForeignPtrArray (batchSize * numParams)
-    withVecPtr params  $ \pp ->
-      withVecPtr inputs  $ \pi_ ->
-      withVecPtr targets $ \pt ->
-      withForeignPtr lossesFp $ \pl ->
-      withForeignPtr gradsFp  $ \pg ->
-        c_vmap_mlp_value_and_grad_f64
-          (castPtrDouble pp) (castPtrDouble pi_) (castPtrDouble pt)
-          (castPtrDouble pl) (castPtrDouble pg)
-          (fromIntegral batchSize) (fromIntegral inDim)
-          (fromIntegral hiddenDim) (fromIntegral outDim)
-    pure (Vec lossesFp 0 batchSize, Vec gradsFp 0 (batchSize * numParams))
+  let numParams = validateMlpArgs "vmapMlpValueAndGrad" params inputs targets batchSize inDim hiddenDim outDim
+  in if batchSize == 0
+       then (fromList [], fromList [])
+       else unsafePerformIO $ do
+         lossesFp <- mallocForeignPtrArray batchSize
+         gradsFp  <- mallocForeignPtrArray (batchSize * numParams)
+         withVecPtr params  $ \pp ->
+           withVecPtr inputs  $ \pi_ ->
+           withVecPtr targets $ \pt ->
+           withForeignPtr lossesFp $ \pl ->
+           withForeignPtr gradsFp  $ \pg ->
+             c_vmap_mlp_value_and_grad_f64
+               (castPtr pp) (castPtr pi_) (castPtr pt)
+               (castPtr pl) (castPtr pg)
+               (fromIntegral batchSize) (fromIntegral inDim)
+               (fromIntegral hiddenDim) (fromIntegral outDim)
+         pure (Vec lossesFp 0 batchSize, Vec gradsFp 0 (batchSize * numParams))
 
 -- | Multi-core parallel fused per-sample valueAndGrad across GHC capabilities.
 -- Because each sample writes to a disjoint slice of the output buffers,
@@ -142,43 +168,42 @@ vmapMlpValueAndGrad params inputs targets batchSize inDim hiddenDim outDim =
 vmapMlpValueAndGradPar
   :: Vec -> Vec -> Vec -> Int -> Int -> Int -> Int -> (Vec, Vec)
 vmapMlpValueAndGradPar params inputs targets batchSize inDim hiddenDim outDim =
-  unsafePerformIO $ do
-    caps <- getNumCapabilities
-    if caps <= 1 || batchSize < caps * 16
-      then pure (vmapMlpValueAndGrad params inputs targets batchSize inDim hiddenDim outDim)
-      else do
-        let numParams = hiddenDim * inDim + hiddenDim + outDim * hiddenDim + outDim
-        lossesFp <- mallocForeignPtrArray batchSize
-        gradsFp  <- mallocForeignPtrArray (batchSize * numParams)
-        let chunkSize = (batchSize + caps - 1) `div` caps
-            ranges =
-              [ (start, min chunkSize (batchSize - start))
-              | c <- [0 .. caps - 1]
-              , let start = c * chunkSize
-              , start < batchSize
-              ]
-        dones <- forM ranges $ \(start, count) -> do
-          done <- newEmptyMVar
-          _ <- forkIO $ do
-            withVecPtr params  $ \pp ->
-              withVecPtr inputs  $ \pi_ ->
-              withVecPtr targets $ \pt ->
-              withForeignPtr lossesFp $ \pl ->
-              withForeignPtr gradsFp  $ \pg ->
-                c_vmap_mlp_value_and_grad_f64
-                  (castPtrDouble pp)
-                  (castPtrDouble (pi_ `plusPtr` (start * inDim * sizeD)))
-                  (castPtrDouble (pt `plusPtr` (start * outDim * sizeD)))
-                  (castPtrDouble (pl `plusPtr` (start * sizeD)))
-                  (castPtrDouble (pg `plusPtr` (start * numParams * sizeD)))
-                  (fromIntegral count) (fromIntegral inDim)
-                  (fromIntegral hiddenDim) (fromIntegral outDim)
-            putMVar done ()
-          pure done
-        forM_ dones takeMVar
-        pure (Vec lossesFp 0 batchSize, Vec gradsFp 0 (batchSize * numParams))
+  let numParams = validateMlpArgs "vmapMlpValueAndGradPar" params inputs targets batchSize inDim hiddenDim outDim
+  in if batchSize == 0
+       then (fromList [], fromList [])
+       else unsafePerformIO $ do
+         caps <- getNumCapabilities
+         if caps <= 1 || batchSize < caps * 16
+           then pure (vmapMlpValueAndGrad params inputs targets batchSize inDim hiddenDim outDim)
+           else do
+             lossesFp <- mallocForeignPtrArray batchSize
+             gradsFp  <- mallocForeignPtrArray (batchSize * numParams)
+             let chunkSize = (batchSize + caps - 1) `div` caps
+                 ranges =
+                   [ (start, min chunkSize (batchSize - start))
+                   | c <- [0 .. caps - 1]
+                   , let start = c * chunkSize
+                   , start < batchSize
+                   ]
+             dones <- forM ranges $ \(start, count) -> do
+               done <- newEmptyMVar
+               _ <- forkIO $ do
+                 withVecPtr params  $ \pp ->
+                   withVecPtr inputs  $ \pi_ ->
+                   withVecPtr targets $ \pt ->
+                   withForeignPtr lossesFp $ \pl ->
+                   withForeignPtr gradsFp  $ \pg ->
+                     c_vmap_mlp_value_and_grad_f64
+                       (castPtr pp)
+                       (castPtr (pi_ `plusPtr` (start * inDim * sizeD)))
+                       (castPtr (pt `plusPtr` (start * outDim * sizeD)))
+                       (castPtr (pl `plusPtr` (start * sizeD)))
+                       (castPtr (pg `plusPtr` (start * numParams * sizeD)))
+                       (fromIntegral count) (fromIntegral inDim)
+                       (fromIntegral hiddenDim) (fromIntegral outDim)
+                 putMVar done ()
+               pure done
+             forM_ dones takeMVar
+             pure (Vec lossesFp 0 batchSize, Vec gradsFp 0 (batchSize * numParams))
   where
     sizeD = sizeOf (0.0 :: Double)
-
-castPtrDouble :: Ptr Double -> Ptr CDouble
-castPtrDouble p = p `plusPtr` 0

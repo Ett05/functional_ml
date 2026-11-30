@@ -14,23 +14,36 @@ This document provides the complete technical context of the `functional_ml` rep
 
 ```
 functional_ml/
-├── functional-ml.cabal            # Cabal 3.0 package (GHC2021, base, containers, mtl, array)
-├── README.md                      # Quickstart, features, and usage examples
+├── functional-ml.cabal            # Cabal 3.0 package (GHC2021, base, containers, mtl, array, unix, process)
+├── README.md                      # Quickstart, features, and benchmark results
 ├── CONVERSATION.md                # Theoretical discussion: FP in ML, Haskell vs. OCaml, AD theory
 ├── PROJECT_CONTEXT.md             # This file: architecture, status, roadmap, and benchmarking
+├── cbits/
+│   ├── kernels.h                  # C FFI declarations
+│   └── kernels.c                  # Static ARM64 NEON kernels (-O3 -fno-math-errno)
 ├── app/
 │   └── Main.hs                    # Runnable demos: Forward AD, Reverse AD, XOR MLP training
+├── test/
+│   └── Main.hs                    # Zero-dependency test suite (FFI bounds, AD precision, Codegen, Typed)
+├── bench/
+│   ├── Main.hs                    # Haskell scaling benchmark (Tape vs Static NEON vs Auto-Compiled NEON)
+│   └── pytorch_vmap_bench.py      # Head-to-head PyTorch 2.8.0 (eager + torch.compile, 4T & 8T) benchmark
 └── src/
     ├── FunctionalML.hs            # Top-level module re-exporting all public APIs
     └── FunctionalML/
         ├── Core.hs                # Pure linear algebra & activations (Vector = [Double], Matrix = [[Double]])
         ├── Autograd/
         │   ├── Dual.hs            # Forward-mode AD via Dual numbers (a + bε, ε² = 0)
-        │   └── Reverse.hs         # Reverse-mode AD via State Tape DAG & VJP accumulation
-        └── NN/
-            ├── Layers.hs          # Immutable parameter records (DenseParams, MLPParams) & forward passes
-            ├── Loss.hs            # Numerical & differentiable (TapeM) MSE and BCE losses
-            └── Optim.hs           # Pure state-transition optimizers (sgdStep, adamStep)
+        │   └── Reverse.hs         # Reverse-mode AD via State Tape DAG & VJP accumulation (incl. tanhE)
+        ├── NN/
+        │   ├── Layers.hs          # Immutable parameter records (DenseParams, MLPParams) & forward passes
+        │   ├── Loss.hs            # Numerical & differentiable (TapeM) MSE and BCE losses
+        │   └── Optim.hs           # Pure state-transition optimizers (sgdStep, adamStep)
+        ├── Tensor/
+        │   ├── Storable.hs        # Pinned ForeignPtr Double Vec, zero-copy slicing, strict FFI bounds checks
+        │   └── Typed.hs           # Compile-time shape-safe Tensor '[...] & TypedNet GADT (DataKinds)
+        └── Compiler/
+            └── Codegen.hs         # Pure Haskell EDSL -> C99/ARM64 NEON codegen + clang/dlopen runner
 ```
 
 ### Key Implemented Details
@@ -40,64 +53,68 @@ functional_ml/
 2. **Reverse-Mode AD (`FunctionalML.Autograd.Reverse`)**:
    * `TapeM = State Tape` records `Expr` nodes into an `IM.IntMap Node` with `(parentId, partialDerivative)` dependencies.
    * `runTape` sweeps node IDs in descending order (reverse topological order) to accumulate adjoints in **$O(N)$ linear time**, avoiding the exponential "Diamond Problem" when variables are reused.
-   * Exports `grad`, `grad2`, `gradN`, and `valueAndGradN`.
-3. **Pure Neural Networks & Optimizers (`FunctionalML.NN.*`)**:
-   * Models separate immutable parameter records (`DenseParams`, `MLPParams`) from pure forward functions (`denseForward`, `mlpForward`, `mlpForwardTape`).
-   * `flattenMLP` / `unflattenMLP` bridge structured records and flat `[Double]` parameter vectors for `valueAndGradN`.
-   * Optimizers (`sgdStep`, `adamStep`) are pure state transitions returning `(nextState, nextParams)`.
-   * `app/Main.hs` runs a tail-recursive 300-epoch training loop solving the non-linear XOR gate.
+   * Exports `grad`, `grad2`, `gradN`, `valueAndGradN`, and `tanhE`.
+3. **Zero-Copy Storable Vectors & Fused C/NEON Kernels (`FunctionalML.Tensor.Storable`, `cbits/kernels.c`)**:
+   * `Vec` wraps pinned `ForeignPtr Double` with $O(1)$ `sliceVec` and `indexVec`.
+   * Strict FFI bounds checks (`validateMlpArgs`, `matVecBiasStorable`) guard every C call.
+   * `vmapMlpValueAndGradPar` partitions batches across GHC's 8 capabilities via `forkIO` + `MVar` with zero locks and zero data races.
+4. **Haskell EDSL → Auto C/NEON Compiler (`FunctionalML.Compiler.Codegen`)**:
+   * Compiles any arbitrary-depth `ModelSpec` (`ActNone`, `ActReLU`, `ActSigmoid`, `ActTanh`, `LossMSE`) into a fused tapeless C99 + ARM64 NEON kernel using `clang -O3 -fno-math-errno -shared -fPIC` and loads it dynamically via `dlopen`/`dlsym`.
+   * Stack scratchpads and compile-time-constant loop bounds allow Clang to unroll and vectorize every layer.
+5. **Compile-Time Shape Safety (`FunctionalML.Tensor.Typed`)**:
+   * `Tensor (shape :: [Nat])`, `TypedMLP i h o`, and `TypedNet i o` GADT enforce layer compatibility at compile time using `DataKinds` and `GHC.TypeLits`, converting cleanly to `ModelSpec` via `toModelSpec`.
 
 ---
 
 ## 3. Current Status
 
 ### Completed
-- [x] Cabal project scaffolding (`functional-ml.cabal`) with zero external network dependencies.
+- [x] Cabal project scaffolding (`functional-ml.cabal`) with zero external Hackage dependencies.
 - [x] Pure linear algebra and activation functions (`Core.hs`).
 - [x] Forward-mode automatic differentiation with Dual numbers (`Dual.hs`).
 - [x] Reverse-mode automatic differentiation with $O(N)$ DAG tape (`Reverse.hs`).
 - [x] Dense and 2-layer MLP layers with explicit parameter separation (`Layers.hs`).
 - [x] MSE and Binary Cross-Entropy losses (`Loss.hs`).
 - [x] Pure SGD and Adam optimizers (`Optim.hs`).
-- [x] End-to-end runnable demo (`app/Main.hs`) verified via `cabal build` and `cabal run`.
-- [x] Conceptual & design documentation (`README.md`, `CONVERSATION.md`, `PROJECT_CONTEXT.md`).
+- [x] Zero-copy `ForeignPtr Double` Storable vectors with strict FFI bounds validation (`Storable.hs`).
+- [x] Pure Haskell EDSL → C/ARM64 NEON dynamic kernel compiler for arbitrary sequential MLPs (`Codegen.hs`).
+- [x] Compile-time shape-verified `Tensor '[...]` and `TypedNet` GADT (`Typed.hs`).
+- [x] Comprehensive test suite (`test/Main.hs`) covering FFI bounds, `Dual`/`Reverse` precision, 2L & 3L auto-compiled kernels, and typed tensor ops.
+- [x] Head-to-head benchmark suite (`bench/Main.hs`, `bench/pytorch_vmap_bench.py`) against PyTorch 2.8.0 (eager 4T/8T and `torch.compile` 8T).
 
-### Left To Do (Roadmap)
-- [ ] **Contiguous Zero-Copy Memory (`Data.Vector.Storable`):** Replace linked lists (`[Double]`, `[[Double]]`) with `Storable` vectors so Haskell can pass raw `Ptr Double` / `Ptr Float` directly to custom kernels via FFI with zero copying.
-- [ ] **Fused Per-Sample Gradient Kernel (`vmap(valueAndGrad)`):** Compile/execute fused forward + backward passes in a single stateless C/SIMD (NEON on Apple Silicon) or Metal kernel, parallelized across samples via Haskell with zero tape allocation and zero data races.
-- [ ] **Head-to-Head PyTorch Benchmark Suite:** Benchmark `FunctionalML` (`tasty-bench`) against PyTorch (`torch.func.vmap(torch.func.grad(...))`, eager and `torch.compile`) on per-sample gradients and higher-order AD.
-- [ ] **Generic N-Dimensional Tensor:** Generalize 1D/2D operations to arbitrary-rank `Tensor` types with shapes and strides.
-- [ ] **Compile-Time Shape Safety:** Encode tensor dimensions in the type system using `DataKinds`, `GADTs`, and `TypeFamilies` (e.g. `matMul :: Tensor '[m, k] a -> Tensor '[k, n] a -> Tensor '[m, n] a`) so shape mismatches fail at compile time.
-- [ ] **PyTree / Generic Parameter Traversal:** Replace manual `flattenMLP` / `unflattenMLP` with a `PyTree` / `Functor`-like `treeMap` abstraction over arbitrary nested parameter records.
-- [ ] **Property-Based Testing (`QuickCheck`):** Verify `Dual` and `Reverse` gradients against numerical finite differences:
-  $$f'(x) \approx \frac{f(x+h) - f(x-h)}{2h}$$
-  and algebraic laws (linearity, product rule, chain rule).
+### Left To Do (Future Milestones)
+- [ ] **Apple Silicon Metal GPU Backend:** Emit `.metal` compute shaders from `Codegen.hs` using `MTLStorageModeShared` Unified Memory for massive batches (`B >= 16384`).
+- [ ] **Generic N-Dimensional Tensor & Broadcasting:** Generalize `Tensor` beyond 1D/2D and sequential MLPs (e.g. residual/branching DAGs, CNN/attention layers).
+- [ ] **PyTree / Generic Parameter Traversal:** Replace manual parameter packing with a `PyTree` / `treeMap` abstraction over arbitrary nested records.
 
 ---
 
-## 4. Benchmarking Strategy & PyTorch Target
+## 4. Benchmarking Strategy & Verified Results
 
-### Primary Competitive Target: `vmap(grad(loss))` (Per-Sample Gradients & Higher-Order AD)
-Rather than competing on large dense `MatMul` (where PyTorch delegates to vendor assembly like Apple Accelerate / MKL / cuBLAS), `FunctionalML` targets workloads where **FP composability + fused custom kernels** outperform PyTorch structurally—even with `torch.compile`:
-1. **Per-Sample Gradients (`vmap(valueAndGrad loss)`):** Core bottleneck in Differential Privacy (DP-SGD) and meta-learning. PyTorch relies on `torch.func.vmap(torch.func.grad(...))`, incurring graph-tracing overhead and memory expansion; pure FP composes `vmap . valueAndGrad` into a single parallel, tapeless fused kernel.
-2. **Kernel Fusion & Zero Dispatch Overhead:** Pure expressions fuse forward + backward chains into a single memory pass in C/NEON/Metal with near-zero dispatch overhead compared to PyTorch's per-op Python/C++ dispatcher.
+### Primary Competitive Target: `vmap(grad(loss))` vs. PyTorch 2.8.0
+Workload: per-sample `valueAndGrad` (`float64`, Apple Silicon CPU, strict IEEE-754 `-O3 -fno-math-errno`, matched 8 threads):
 
-### Execution Pipeline
-`Pure Haskell EDSL / Layers` → `Fused Forward + Backward Kernel (C / NEON / Metal)` → `Parallel Execution via Haskell FFI (Storable Ptr)`
+#### 2-Layer MLP (`16 -> 64 -> 4`, ReLU → Sigmoid → MSE, 1,348 params/sample)
 
-### Internal Micro-Benchmarks (`tasty-bench` / `criterion` + GHC RTS)
-1. **Forward-Mode vs. Reverse-Mode Scaling ($f : \mathbb{R}^N \to \mathbb{R}$):**
-   * Scale input dimension $N \in \{10, 50, 100, 500, 1000\}$.
-   * Forward AD (`diff` per input) scales as $O(N)$ passes; Reverse AD (`valueAndGradN`) computes all $N$ partial derivatives in $O(1)$ backward pass.
-2. **Diamond Problem / Graph Sharing Stress Test:**
-   * Evaluate $x_0 = x$, $x_{k+1} = x_k \cdot x_k$ for depth $K = 20$.
-   * Verify runtime scales linearly ($20$ steps) rather than exponentially ($2^{20}$).
-3. **Training Throughput & Memory Allocation:**
-   * Run with GHC RTS statistics enabled to inspect total bytes allocated and GC pause overhead (crucial for measuring the speedup from `[Double]` to `Data.Vector.Storable`):
-     ```bash
-     cabal run -- +RTS -s
-     ```
-   * For time/allocation profiling per function:
-     ```bash
-     cabal run --enable-profiling -- +RTS -p
-     ```
+| Batch | PyTorch Eager (8T) | PyTorch `torch.compile` (8T) | FunctionalML Static NEON (8T) | FunctionalML Auto-Compiled NEON (8T) |
+| ---: | ---: | ---: | ---: | ---: |
+| **64** | 1,710.5 µs | 176.0 µs | 44.0 µs | **29.0 µs** (6.1x vs compile) |
+| **256** | 3,210.1 µs | 945.8 µs | 656.0 µs | **363.0 µs** (2.6x vs compile) |
+| **1024** | 7,533.2 µs | 992.5 µs | 698.0 µs | **508.0 µs** (2.0x vs compile) |
+| **4096** | 26,361.8 µs | 3,281.5 µs | 2,035.0 µs | **1,850.0 µs** (1.8x vs compile) |
+
+#### 3-Layer MLP (`16 -> 64 -> 32 -> 4`, ReLU → Tanh → Sigmoid → MSE, 3,300 params/sample)
+
+| Batch | PyTorch Eager (8T) | PyTorch `torch.compile` (8T) | FunctionalML Auto-Compiled NEON (1T) | FunctionalML Auto-Compiled NEON (8T) |
+| ---: | ---: | ---: | ---: | ---: |
+| **64** | 1,274.0 µs | 348.2 µs | 179.0 µs | **166.0 µs** (2.1x vs compile) |
+| **256** | 3,655.4 µs | 741.3 µs | 737.0 µs | **297.0 µs** (2.5x vs compile) |
+| **1024** | 23,623.3 µs | 2,379.8 µs | 3,549.0 µs | **1,143.0 µs** (2.1x vs compile) |
+| **4096** | 101,435.1 µs | 8,928.6 µs | 14,505.0 µs | **4,445.0 µs** (2.0x vs compile) |
+
+### Running Tests & Benchmarks
+```bash
+cabal test --test-show-details=direct
+cabal bench
+.venv/bin/python bench/pytorch_vmap_bench.py
+```

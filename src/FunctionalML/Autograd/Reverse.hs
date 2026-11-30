@@ -15,6 +15,7 @@ module FunctionalML.Autograd.Reverse
   , logE
   , reluE
   , sigmoidE
+  , tanhE
   , grad
   , grad2
   , gradN
@@ -120,6 +121,12 @@ sigmoidE a =
   let s = 1.0 / (1.0 + exp (- exprVal a))
       d = s * (1.0 - s)
   in recordUnaryOp s d a
+
+tanhE :: Expr -> TapeM Expr
+tanhE a =
+  let t = tanh (exprVal a)
+      d = 1.0 - t * t
+  in recordUnaryOp t d a
 
 -- | Run the Tape and evaluate reverse-mode automatic differentiation (Backprop).
 -- By evaluating nodes in descending index order, we process the DAG in reverse topological order,

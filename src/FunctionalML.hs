@@ -6,6 +6,8 @@ module FunctionalML
   , module FunctionalML.NN.Loss
   , module FunctionalML.NN.Optim
   , module FunctionalML.Tensor.Storable
+  , module FunctionalML.Compiler.Codegen
+  , module FunctionalML.Tensor.Typed
   ) where
 
 import FunctionalML.Core
@@ -15,3 +17,5 @@ import FunctionalML.NN.Layers
 import FunctionalML.NN.Loss
 import FunctionalML.NN.Optim
 import FunctionalML.Tensor.Storable
+import FunctionalML.Compiler.Codegen
+import FunctionalML.Tensor.Typed

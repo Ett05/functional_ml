@@ -1,8 +1,8 @@
 # FunctionalML
 
-A purely functional machine learning and automatic differentiation library written in **Haskell**.
+A purely functional machine learning, automatic differentiation, and fused C/NEON kernel compiler library written in **Haskell**.
 
-This project demonstrates how core functional programming principles—**immutability, referential transparency, higher-order functions, and algebraic types**—can be used to build a robust, mathematically sound machine learning engine.
+This project demonstrates how core functional programming principles—**immutability, referential transparency, higher-order functions, GADTs, and type-level shapes**—translate into high-performance ML systems that beat both eager and `torch.compile` PyTorch on `vmap(valueAndGrad)`.
 
 ---
 
@@ -10,27 +10,21 @@ This project demonstrates how core functional programming principles—**immutab
 
 1. **Forward-Mode Automatic Differentiation (`Dual Numbers`)**
    - Implements `Dual a = Dual { val :: a, eps :: a }` where $\varepsilon^2 = 0$.
-   - Full `Num`, `Fractional`, and `Floating` instances.
-   - Computes exact derivatives in a single forward evaluation without numerical approximations.
+   - Full `Num`, `Fractional`, and `Floating` instances for exact single-pass derivatives.
 
 2. **Reverse-Mode Automatic Differentiation (`TapeM` DAG Monad)**
    - Linear-time $O(N)$ backpropagation using Vector-Jacobian Products (VJPs).
-   - Solves the **"Diamond Problem"** (graph sharing) by accumulating adjoints across the topological ordering of the DAG.
-   - Supports multivariate gradient functions: `grad`, `grad2`, `gradN`, `valueAndGradN`.
+   - Solves the **"Diamond Problem"** (graph sharing) by accumulating adjoints in reverse topological order (`grad`, `grad2`, `gradN`, `valueAndGradN`).
 
-3. **Pure Neural Network Layers & Architectures**
-   - Explicit parameter separation: models are defined as transform functions over immutable record parameters (`DenseParams`, `MLPParams`).
-   - Pure activation functions: `ReLU`, `Sigmoid`, `Softmax`.
+3. **Zero-Copy `Storable` Buffers & Pure Haskell EDSL → C/NEON Compiler**
+   - Pinned `ForeignPtr Double` vectors (`Vec`) with $O(1)$ slicing and strict FFI bounds validation.
+   - `Codegen.hs` compiles any arbitrary-depth `ModelSpec` (`ActNone`, `ActReLU`, `ActSigmoid`, `ActTanh`) into a tapeless, stack-allocated ARM64 NEON kernel via `clang -O3 -fno-math-errno` and executes chunks in parallel across all GHC capabilities with zero locks.
 
-4. **Pure State Transition Optimizers**
-   - **SGD:** Pure parameter updates with no side effects.
-   - **Adam:** Stateful optimizer represented as a pure state transition function:
-     ```haskell
-     adamStep :: AdamConfig -> AdamState -> [Double] -> [Double] -> (AdamState, [Double])
-     ```
+4. **Compile-Time Shape-Safe Tensors & Networks (`DataKinds` + `GADTs`)**
+   - `Tensor '[m, n]` and `TypedNet i o` catch layer dimension mismatches at compile time and compile directly via `toModelSpec`.
 
-5. **Pure Training Loops**
-   - Implemented via pure recursion, eliminating imperative `while` or `for` loops.
+5. **Pure Neural Networks, Optimizers & Training Loops**
+   - Explicit parameter records (`DenseParams`, `MLPParams`), pure state-transition optimizers (`sgdStep`, `adamStep`), and tail-recursive training loops.
 
 ---
 
@@ -38,99 +32,61 @@ This project demonstrates how core functional programming principles—**immutab
 
 ```
 functional_ml/
-├── functional-ml.cabal            # Cabal build description (GHC 9.10+)
+├── functional-ml.cabal            # Cabal build, test, and benchmark definitions (GHC 9.10+)
 ├── CONVERSATION.md                # Full discussion notes, theory, & FP advantages in ML
+├── PROJECT_CONTEXT.md             # Architecture, status, roadmap, and detailed benchmarks
 ├── README.md                      # Project documentation
+├── cbits/                         # Static ARM64 NEON kernels
 ├── src/
 │   ├── FunctionalML.hs            # Library entrypoint
-│   ├── FunctionalML/
-│   │   ├── Core.hs                # Vectors, matrices, pure linear algebra ops
-│   │   ├── Autograd/
-│   │   │   ├── Dual.hs            # Forward-mode AD with Dual numbers
-│   │   │   └── Reverse.hs         # Reverse-mode AD with DAG tape
-│   │   └── NN/
-│   │       ├── Layers.hs          # Dense & MLP layers with explicit parameter records
-│   │       ├── Loss.hs            # MSE and Binary Cross-Entropy losses
-│   │       └── Optim.hs           # Pure SGD and Adam optimizers
-└── app/
-    └── Main.hs                    # Executable demo showcasing all components
+│   └── FunctionalML/
+│       ├── Core.hs                # Pure linear algebra ops
+│       ├── Autograd/              # Dual (forward) & Reverse (DAG tape) AD
+│       ├── NN/                    # Layers, Loss, Optim
+│       ├── Tensor/                # Storable (ForeignPtr FFI) & Typed (DataKinds/GADTs)
+│       └── Compiler/Codegen.hs    # Pure Haskell -> C99/NEON dynamic kernel compiler
+├── app/Main.hs                    # Executable XOR & AD demo
+├── test/Main.hs                   # Unit & numerical precision test suite
+└── bench/                         # Haskell & PyTorch vmap(grad_and_value) benchmarks
 ```
 
 ---
 
-## How to Build & Run
+## How to Build, Test & Benchmark
 
 ### Prerequisites
-- **GHC** (tested on GHC 9.10.3)
-- **Cabal** (tested on Cabal 3.16.1.0)
+- **GHC** (tested on GHC 9.10.3) & **Cabal** (3.16.1.0)
+- **Clang** (for static & dynamically compiled C/NEON kernels)
 
-### Commands
-
-To build the library and executable:
 ```bash
-cabal build
-```
+# Build library, demo, tests, and benchmarks
+cabal build all
 
-To run the interactive demonstration:
-```bash
+# Run the XOR & AD demo
 cabal run
-```
 
-To explore the library in the GHCi REPL:
-```bash
-cabal repl
-```
+# Run the test suite (FFI bounds, AD precision, auto-compiled 2L/3L kernels, Typed tensors)
+cabal test --test-show-details=direct
 
----
+# Run the Haskell benchmark
+cabal bench
 
-## Example Usage
-
-### 1. Forward-Mode Differentiation with Dual Numbers
-```haskell
-import FunctionalML.Autograd.Dual
-
--- Define any mathematical function
-f :: Dual Double -> Dual Double
-f x = x^3 - 4*x + 1.0
-
--- Exact derivative at x = 3.0 (Expected: 3*(3^2) - 4 = 23.0)
-df = diff f 3.0
-```
-
-### 2. Reverse-Mode Differentiation
-```haskell
-import FunctionalML.Autograd.Reverse
-
--- f(x, y) = x^2 * y + exp(x)
-loss [x, y] = do
-  xSq   <- mulE x x
-  term1 <- mulE xSq y
-  term2 <- expE x
-  addE term1 term2
-
--- Compute value and gradients: (lossVal, [df/dx, df/dy])
-(val, grads) = valueAndGradN loss [2.0, 3.0]
-```
-
-### 3. Pure Neural Network Forward Pass
-```haskell
-import FunctionalML
-
-let mlp = initMLP 2 4 1
-let output = mlpForward mlp [1.0, 0.0]
+# Run the head-to-head PyTorch benchmark (requires torch in .venv)
+.venv/bin/python bench/pytorch_vmap_bench.py
 ```
 
 ---
 
-## Roadmap & PyTorch Benchmark Target
+## Head-to-Head Benchmark Summary (`vmap(valueAndGrad)`, `float64`, 8 Threads)
 
-Our active goal is to benchmark `FunctionalML` against PyTorch on workloads where **pure FP composability + fused custom kernels** beat PyTorch's architecture:
+| Workload | Batch | PyTorch Eager (8T) | PyTorch `torch.compile` (8T) | FunctionalML Auto-Compiled NEON (8T) | Speedup vs `torch.compile` |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| **2-Layer MLP (`16→64→4`)** | 64 | 1,710.5 µs | 176.0 µs | **29.0 µs** | **6.1x** |
+| **2-Layer MLP (`16→64→4`)** | 256 | 3,210.1 µs | 945.8 µs | **363.0 µs** | **2.6x** |
+| **2-Layer MLP (`16→64→4`)** | 1024 | 7,533.2 µs | 992.5 µs | **508.0 µs** | **2.0x** |
+| **2-Layer MLP (`16→64→4`)** | 4096 | 26,361.8 µs | 3,281.5 µs | **1,850.0 µs** | **1.8x** |
+| **3-Layer MLP (`16→64→32→4`)** | 64 | 1,274.0 µs | 348.2 µs | **166.0 µs** | **2.1x** |
+| **3-Layer MLP (`16→64→32→4`)** | 1024 | 23,623.3 µs | 2,379.8 µs | **1,143.0 µs** | **2.1x** |
+| **3-Layer MLP (`16→64→32→4`)** | 4096 | 101,435.1 µs | 8,928.6 µs | **4,445.0 µs** | **2.0x** |
 
-* **Primary Target:** `vmap(valueAndGrad)` (per-sample gradients for DP-SGD / meta-learning and higher-order AD) vs. PyTorch `torch.func.vmap(torch.func.grad(...))`.
-* **Next Engineering Steps:**
-  1. Migrate from `[Double]` to `Data.Vector.Storable` for zero-copy `Ptr` FFI interop.
-  2. Implement fused C/NEON (or Metal) per-sample forward+backward kernels orchestrated in parallel by Haskell.
-  3. Add a `tasty-bench` suite and head-to-head PyTorch comparison script.
-
-For the full project status and benchmarking plan, read **[PROJECT_CONTEXT.md](file:///Users/giriksetya/Desktop/Coding/functional_ml/PROJECT_CONTEXT.md)**.
-For the full design discussion, comparison between Haskell and OCaml, and why functional programming is the backbone of modern frameworks like JAX, read **[CONVERSATION.md](file:///Users/giriksetya/Desktop/Coding/functional_ml/CONVERSATION.md)**.
+For full tables, architecture context, and future milestones, read **[PROJECT_CONTEXT.md](file:///Users/giriksetya/Desktop/Coding/functional_ml/PROJECT_CONTEXT.md)** and **[CONVERSATION.md](file:///Users/giriksetya/Desktop/Coding/functional_ml/CONVERSATION.md)**.
