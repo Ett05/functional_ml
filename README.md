@@ -100,3 +100,14 @@ cabal bench
 
 For full benchmark tables and methodology, read **[BENCHMARKS.md](file:///Users/giriksetya/Desktop/Coding/functional_ml/BENCHMARKS.md)**.
 For architecture context and future milestones, read **[PROJECT_CONTEXT.md](file:///Users/giriksetya/Desktop/Coding/functional_ml/PROJECT_CONTEXT.md)** and **[CONVERSATION.md](file:///Users/giriksetya/Desktop/Coding/functional_ml/CONVERSATION.md)**.
+
+<!--
+{
+  "portfolio": true,
+  "name": "FunctionalML",
+  "innieName": "MDR Functional Tensor Compiler",
+  "description": "Purely functional ML, autograd, and Haskell EDSL-to-C99/ARM64 NEON kernel compiler with compile-time shape-safe DataKinds/GADTs tensors and an end-to-end TinyGPT Transformer, beating torch.compile by 1.8x–6.1x on vmap(valueAndGrad).",
+  "innieDescription": "Tapeless stack-allocated C99/NEON kernel compiler lowering statically typed Haskell tensor graphs.",
+  "techStack": ["Haskell", "C99", "ARM64 NEON", "Clang", "FFI", "GADTs"]
+}
+-->
