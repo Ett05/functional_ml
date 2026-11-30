@@ -89,4 +89,5 @@ cabal bench
 | **3-Layer MLP (`16→64→32→4`)** | 1024 | 23,623.3 µs | 2,379.8 µs | **1,143.0 µs** | **2.1x** |
 | **3-Layer MLP (`16→64→32→4`)** | 4096 | 101,435.1 µs | 8,928.6 µs | **4,445.0 µs** | **2.0x** |
 
-For full tables, architecture context, and future milestones, read **[PROJECT_CONTEXT.md](file:///Users/giriksetya/Desktop/Coding/functional_ml/PROJECT_CONTEXT.md)** and **[CONVERSATION.md](file:///Users/giriksetya/Desktop/Coding/functional_ml/CONVERSATION.md)**.
+For full benchmark tables and methodology, read **[BENCHMARKS.md](file:///Users/giriksetya/Desktop/Coding/functional_ml/BENCHMARKS.md)**.
+For architecture context and future milestones, read **[PROJECT_CONTEXT.md](file:///Users/giriksetya/Desktop/Coding/functional_ml/PROJECT_CONTEXT.md)** and **[CONVERSATION.md](file:///Users/giriksetya/Desktop/Coding/functional_ml/CONVERSATION.md)**.
